@@ -11,9 +11,14 @@ async function refresh() {
       ? 'Host registered to: ' + subscriptions.join(', ')
       : 'No host is registered to events — events stay queued until the host sends RegisterEvent';
     const screen = status.screen || {name: 'idle'};
-    document.getElementById('screen').textContent = screen.name === 'deny'
-      ? 'Device screen (' + screen.device + '): access denied — ' + screen.display_text
-      : 'Device screen: idle';
+    let text = 'Device screen: idle';
+    if (screen.name === 'deny') {
+      text = 'Device screen (' + screen.device + '): access denied — ' + screen.display_text;
+    } else if (screen.app_state === 'UNLOCKED' || screen.app_state === 'LOCKED') {
+      text = 'Device screen (' + screen.device + '): ' + screen.app_state
+        + (screen.display_text ? ' — ' + screen.display_text : '');
+    }
+    document.getElementById('screen').textContent = text;
     const tbody = document.getElementById('events');
     tbody.replaceChildren();
     for (const e of events) {

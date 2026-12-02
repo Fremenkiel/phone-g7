@@ -47,6 +47,8 @@ The emulator answers these requests with state 0:
 - `RegisterEvent` and `UnregisterEvent`
 - `App.StartUnlockProcess`. The emulator then sends the event `App.UnlockProcessResult` with `AccessGranted` true.
 - `App.StartDenyProcess`. The emulator sends no event after the response. See "Deny process".
+- `App.SetAppState`. See "App state".
+- `App.GetAppState`. The response has the current `AppState` and `Device`.
 
 The emulator answers all other requests with state 255 (unknown command).
 
@@ -58,6 +60,18 @@ When the host sends `App.StartDenyProcess`, the emulator does these steps:
 3. It goes back to the idle screen after `Timeout_ms`. If the request has no `Timeout_ms`, the time is 3 seconds.
 
 The deny completes the identification. A later `App.StartUnlockProcess` does not get the id of the denied card, barcode or PIN.
+
+# App state
+The host locks or unlocks the device permanently with `App.SetAppState`. The `AppState` is `IDLE`, `UNLOCKED` or `LOCKED`.
+
+The emulator does these steps:
+
+1. It answers with state 0 and an empty `Data` object. If the `AppState` is not one of the three values, it answers with state 2.
+2. It cancels the active process. A later `App.StartUnlockProcess` does not get the last id.
+3. It sends the event `App.AppStateChanged` with the new `AppState` and the `Device`. If the request has no `Device`, the value is `ALL`.
+4. If the request has `Timeout_ms`, it goes back to `IDLE` after that time. Then it sends `App.AppStateChanged` with `IDLE`.
+
+The frontend shows the state in the line "Device screen".
 
 # Test
 go test ./...

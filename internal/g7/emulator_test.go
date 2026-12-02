@@ -306,3 +306,59 @@ func TestIdentEvents(t *testing.T) {
 		t.Fatalf("a card read has an empty segment list: %s", payload)
 	}
 }
+
+func TestSetAppState(t *testing.T) {
+	h, target := newHost(t)
+	emulator := NewEmulator(&memoryRepository{}, "GT7-0001", "token")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go emulator.ConnectForever(ctx, target)
+	<-h.header
+	ws := <-h.conn
+
+	heartbeat := h.next()
+	h.send(ws, CmdHeartbeat, MessageTypeResponse, *heartbeat.TransactionID, map[string]any{"HBI": 60})
+
+	h.send(ws, CmdRegisterEvent, MessageTypeRequest, 1, RegisterEventRequestBody{Event: "App.*"})
+	h.wantResponse(CmdRegisterEvent, 1, StateOK)
+
+	wantChanged := func(state string) {
+		t.Helper()
+		command := h.next()
+		if command.CommandType != CmdAppAppStateChanged || command.MessageType != MessageTypeEvent {
+			t.Fatalf("got %s %s, want App.AppStateChanged Evt", command.CommandType, command.MessageType)
+		}
+		want := `{"AppState":"` + state + `","Device":"ALL"}`
+		if string(command.Data) != want {
+			t.Fatalf("got %s, want %s", command.Data, want)
+		}
+	}
+
+	for tid, state := range map[int64]string{10: AppStateUnlocked, 11: AppStateLocked} {
+		h.send(ws, CmdAppSetAppState, MessageTypeRequest, tid, SetAppStateRequestBody{AppState: state})
+		response := h.wantResponse(CmdAppSetAppState, tid, StateOK)
+		if string(response.Data) != "{}" {
+			t.Fatalf("got data %s, want {}", response.Data)
+		}
+		wantChanged(state)
+
+		h.send(ws, CmdAppGetAppState, MessageTypeRequest, tid+100, nil)
+		response = h.wantResponse(CmdAppGetAppState, tid+100, StateOK)
+		if got := `{"AppState":"` + state + `","Device":"ALL"}`; string(response.Data) != got {
+			t.Fatalf("got %s, want %s", response.Data, got)
+		}
+		if emulator.Screen().AppState != state {
+			t.Fatalf("got screen %+v, want %s", emulator.Screen(), state)
+		}
+	}
+
+	h.send(ws, CmdAppSetAppState, MessageTypeRequest, 20, SetAppStateRequestBody{AppState: "OPEN"})
+	h.wantResponse(CmdAppSetAppState, 20, StateParameterError)
+
+	// After Timeout_ms, the device goes back to IDLE.
+	h.send(ws, CmdAppSetAppState, MessageTypeRequest, 21, SetAppStateRequestBody{AppState: AppStateUnlocked, TimeoutMs: new(200)})
+	h.wantResponse(CmdAppSetAppState, 21, StateOK)
+	wantChanged(AppStateUnlocked)
+	wantChanged(AppStateIdle)
+}

@@ -31,6 +31,13 @@ const heartbeatGrace = 10 * time.Second
 // documentation gives no default, so this value is an assumption.
 const defaultDenyTimeout = 3 * time.Second
 
+// The App states of App.SetAppState, App.GetAppState and App.AppStateChanged.
+const (
+	AppStateIdle     = "IDLE"
+	AppStateUnlocked = "UNLOCKED"
+	AppStateLocked   = "LOCKED"
+)
+
 // The screen names of Screen.
 const (
 	ScreenIdle = "idle"
@@ -46,6 +53,9 @@ type Screen struct {
 
 	// DisplayText is the text of the host. It can be HTML.
 	DisplayText string `json:"display_text,omitempty"`
+
+	// AppState is the App state: IDLE, UNLOCKED (permanent) or LOCKED (permanent).
+	AppState string `json:"app_state"`
 
 	// until is the time at which the device goes back to the idle screen.
 	until time.Time
@@ -82,6 +92,10 @@ type Emulator struct {
 
 	// screen is the screen of the last process. It is valid until its time is over.
 	screen Screen
+
+	appState       Screen
+	appStateTimer  *time.Timer
+	appStateSerial int64
 
 	heartbeatInterval time.Duration
 
@@ -124,10 +138,15 @@ func (e *Emulator) Screen() Screen {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.screen.Name == "" || !time.Now().Before(e.screen.until) {
-		return Screen{Name: ScreenIdle}
+	if e.appState.AppState != "" && e.appState.AppState != AppStateIdle {
+		return e.appState
 	}
-	return e.screen
+	if e.screen.Name == "" || !time.Now().Before(e.screen.until) {
+		return Screen{Name: ScreenIdle, AppState: AppStateIdle}
+	}
+	screen := e.screen
+	screen.AppState = AppStateIdle
+	return screen
 }
 
 // SubscribedTo tells if the host registered to the event. A name that ends with "*" selects all
@@ -195,6 +214,7 @@ func (e *Emulator) resetSession() {
 	e.onlineDecision = false
 	e.lastIdent = nil
 	e.screen = Screen{}
+	e.clearAppStateLocked()
 	e.heartbeatInterval = defaultHeartbeatInterval
 	e.lastHeartbeatSent = time.Time{}
 	e.lastHostHeartbeat = time.Time{}
@@ -454,6 +474,18 @@ func (e *Emulator) handleRequest(ctx context.Context, ws *websocket.Conn, payloa
 
 	case CmdAppStartDenyProcess:
 		return e.handleStartDenyProcess(ctx, ws, payload)
+
+	case CmdAppSetAppState:
+		return e.handleSetAppState(ctx, ws, payload)
+
+	case CmdAppGetAppState:
+		if _, err := DecodeData[GetAppStateRequestBody](*payload); err != nil {
+			return e.respond(ctx, ws, payload, StateParameterError, nil)
+		}
+		e.mu.Lock()
+		body := e.appStateBodyLocked()
+		e.mu.Unlock()
+		return e.respond(ctx, ws, payload, StateOK, body)
 	}
 
 	// The emulator does not have this command. The protocol gives state 255 for such a request.
@@ -492,6 +524,111 @@ func (e *Emulator) handleStartDenyProcess(ctx context.Context, ws *websocket.Con
 	e.mu.Unlock()
 
 	return e.respond(ctx, ws, payload, StateOK, nil)
+}
+
+// handleSetAppState does App.SetAppState. The request cancels all active processes. The device
+// answers with state 0 and an empty data object, then sends the event App.AppStateChanged. With
+// "Timeout_ms", the device goes back to IDLE after that time and sends App.AppStateChanged again.
+func (e *Emulator) handleSetAppState(ctx context.Context, ws *websocket.Conn, payload *Command) error {
+	body, err := DecodeData[SetAppStateRequestBody](*payload)
+	if err != nil || (body.TimeoutMs != nil && *body.TimeoutMs < 0) {
+		return e.respond(ctx, ws, payload, StateParameterError, nil)
+	}
+	switch body.AppState {
+	case AppStateIdle, AppStateUnlocked, AppStateLocked:
+	default:
+		return e.respond(ctx, ws, payload, StateParameterError, nil)
+	}
+
+	device := "ALL"
+	if body.Device != nil && *body.Device != "" {
+		device = *body.Device
+	}
+
+	e.mu.Lock()
+	e.clearAppStateLocked()
+	e.lastIdent = nil
+	e.screen = Screen{}
+	if body.AppState != AppStateIdle {
+		e.appState = Screen{Name: strings.ToLower(body.AppState), Device: device, AppState: body.AppState}
+		if body.DisplayText != nil {
+			e.appState.DisplayText = *body.DisplayText
+		}
+		if body.TimeoutMs != nil && *body.TimeoutMs > 0 {
+			timeout := time.Duration(*body.TimeoutMs) * time.Millisecond
+			serial := e.appStateSerial
+			e.appStateTimer = time.AfterFunc(timeout, func() { e.appStateTimeout(serial, device) })
+		}
+	}
+	e.mu.Unlock()
+
+	if err := e.respond(ctx, ws, payload, StateOK, nil); err != nil {
+		return err
+	}
+	return e.queueAppStateChanged(ctx, body.AppState, device)
+}
+
+// clearAppStateLocked sets the App state to IDLE and stops the timeout. The caller holds e.mu.
+func (e *Emulator) clearAppStateLocked() {
+	if e.appStateTimer != nil {
+		e.appStateTimer.Stop()
+	}
+	e.appStateSerial++
+	e.appState = Screen{}
+	e.appStateTimer = nil
+}
+
+// appStateBodyLocked is the response of App.GetAppState. The caller holds e.mu.
+func (e *Emulator) appStateBodyLocked() AppStateBody {
+	state := AppStateIdle
+	if e.appState.AppState != "" {
+		state = e.appState.AppState
+	}
+	body := AppStateBody{AppState: new(state)}
+	if e.appState.Device != "" {
+		body.Device = new(e.appState.Device)
+	}
+	return body
+}
+
+// appStateTimeout sets the App state back to IDLE after "Timeout_ms". A later App.SetAppState
+// changes the serial, so an old timer does nothing.
+func (e *Emulator) appStateTimeout(serial int64, device string) {
+	e.mu.Lock()
+	if serial != e.appStateSerial {
+		e.mu.Unlock()
+		return
+	}
+	e.clearAppStateLocked()
+	e.mu.Unlock()
+
+	if err := e.queueAppStateChanged(context.Background(), AppStateIdle, device); err != nil {
+		logger.LogError("emulator", "failed to queue App.AppStateChanged", slog.Any("error", err))
+	}
+}
+
+// queueAppStateChanged puts the event App.AppStateChanged in the queue. The session sends it
+// when the host is registered to it.
+func (e *Emulator) queueAppStateChanged(ctx context.Context, state, device string) error {
+	command, err := NewCommand(CmdAppAppStateChanged, MessageTypeEvent, AppStateBody{
+		AppState: new(state),
+		Device:   new(device),
+	})
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(command)
+	if err != nil {
+		return err
+	}
+	if _, err := e.repository.CreateOutgoingEvent(ctx, string(payload)); err != nil {
+		return err
+	}
+	select {
+	case e.Wake <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // respond sends the response to a request. The response has the command name, the transaction ID
